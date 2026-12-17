@@ -10,7 +10,7 @@ dataset = "/content/dummy_dataset.xlsx"
 networks = 100
 
 subprocess.run(
-    [sys.executable, "/content/mighty_deep_standalone_runner_20261013.py",
+    [sys.executable, "/content/mighty_deep_v2_standalone_runner_20261217.py",
      "--dataset", dataset, "--networks", str(networks)],
     check=True,
     cwd="/content",
