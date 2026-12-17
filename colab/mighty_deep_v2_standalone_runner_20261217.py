@@ -1,9 +1,9 @@
-"""Self-contained Colab MightyNet bootstrap runner.
-Usage: python mighty_standalone_runner_20261013.py --dataset data.xlsx --networks 1000
+"""Self-contained Colab MightyNet_v2 bootstrap runner.
+Usage: python mighty_deep_standalone_runner_20261013.py --dataset data.xlsx --networks 1000
 Supports CSV/XLSX with binary target labels and finite numeric features.
 Uses 1.6*n replacement draws, disjoint architecture/leaf patients, per-model
 normalization, early stopping and Platt calibration; metrics use OOB rows only.
-No RPCA preprocessing is applied. Model implementation copied from mighty_net.py.
+No RPCA preprocessing is applied. MightyNet_v2 follows metwork_v2_bootstrap.py.
 """
 
 import argparse
@@ -40,6 +40,35 @@ class MightyNet(nn.Module):
             x = self.dropout(self.relu(self.fc2(x)))
         x = self.fc3(x)
         return x
+
+
+class MightyNet_v2(MightyNet):
+    """Each estimator learns a separate soft gate on normalized patient features."""
+
+    def __init__(
+        self,
+        input_dim,
+        hidden_dim=64,
+        dropout=0.0,
+        num_hidden_layers=2,
+        mask_hidden_dim=8,
+        temperature=1.0,
+    ):
+        super().__init__(input_dim, hidden_dim, dropout, num_hidden_layers)
+        if mask_hidden_dim < 1 or not np.isfinite(temperature) or temperature <= 0:
+            raise ValueError("Mask width and temperature must be positive and finite.")
+        self.temperature = temperature
+        self.selector = nn.Sequential(
+            nn.Linear(input_dim, mask_hidden_dim),
+            nn.ReLU(),
+            nn.Linear(mask_hidden_dim, input_dim),
+        )
+
+    def get_feature_mask(self, x):
+        return torch.sigmoid(self.selector(x) / self.temperature)
+
+    def forward(self, x):
+        return super().forward(x * self.get_feature_mask(x))
 
 
 # -----------------------------
@@ -353,6 +382,8 @@ class DeepMIGHT:
         device=None,
         num_hidden_layers=2,
         normalize_inputs=False,
+        mask_hidden_dim=8,
+        temperature=1.0,
     ):
         self.input_dim = input_dim
         if isinstance(num_models, list):
@@ -378,15 +409,17 @@ class DeepMIGHT:
         ):
             raise ValueError("Provide one feature set per model, each of input_dim length.")
 
-        self.base_model = MightyNet(
+        model_kwargs = dict(
             input_dim=input_dim,
             hidden_dim=hidden_dim,
             dropout=dropout,
             num_hidden_layers=num_hidden_layers,
-        ).to(self.device)
-
+            mask_hidden_dim=mask_hidden_dim,
+            temperature=temperature,
+        )
+        self.base_model = MightyNet_v2(**model_kwargs).to(self.device)
         models = [
-            MightyNet(input_dim, hidden_dim, dropout, num_hidden_layers).to(self.device)
+            MightyNet_v2(**model_kwargs).to(self.device)
             for _ in range(self.num_models)
         ]
         self.params, self.buffers = stack_module_state(models)
@@ -929,8 +962,10 @@ def metwork_bootstrap(
     calibration_epochs=150,
     calibration="platt",
     device=None,
+    mask_hidden_dim=8,
+    temperature=0.5,
 ):
-    """Train compact MightyNet ensembles and return mean OOB probabilities.
+    """Train compact MightyNet_v2 ensembles and return mean OOB probabilities.
 
     The defaults were selected with small repeated OOB comparisons on this
     179-by-5340 RPCA residual matrix. Each model scales only its own training
@@ -978,6 +1013,8 @@ def metwork_bootstrap(
             dropout=dropout,
             num_hidden_layers=num_hidden_layers,
             normalize_inputs=True,
+            mask_hidden_dim=mask_hidden_dim,
+            temperature=temperature,
         )
         model.fit_networks(
             X,
@@ -1119,7 +1156,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--networks", type=int, default=1000)
+    parser.add_argument("--mask-hidden-dim", type=int, default=8)
+    parser.add_argument("--temperature", type=float, default=0.5)
     args = parser.parse_args()
+    if args.mask_hidden_dim < 1 or not np.isfinite(args.temperature) or args.temperature <= 0:
+        parser.error("Mask width and temperature must be positive and finite.")
     if args.networks < 1:
         parser.error("--networks must be positive")
     X, y, sample_ids = load_dataset(args.dataset)
@@ -1134,6 +1175,9 @@ def main():
     else:
         budget, cap = 256 * 1024**2, 16
     per_model_bytes = 4 * (X.shape[1] * (32 * 8 + len(y) * 3 + 16 * 8) + 4096)
+    # Include both selector projections and biases with optimizer and training copies.
+    selector_params = (2 * X.shape[1] + 1) * args.mask_hidden_dim + X.shape[1]
+    per_model_bytes += 4 * 8 * selector_params
     model_batch = max(1, min(args.networks, cap, budget // per_model_bytes))
     print(f"Device: {device}; concurrent networks: {model_batch}", flush=True)
     probabilities, labels, counts = metwork_bootstrap(
@@ -1143,6 +1187,8 @@ def main():
         model_batch=model_batch,
         device=device,
         random_state=23,
+        mask_hidden_dim=args.mask_hidden_dim,
+        temperature=args.temperature,
     )
     positive = probabilities[:, 1]
     covered = counts > 0
@@ -1157,7 +1203,7 @@ def main():
             "OOB coverage lacks both classes; AUC and sensitivities are unavailable. Increase networks."
         )
     result = {
-        "Classification Algorithm": "MightyNet-bootstrap-OOB",
+        "Classification Algorithm": "MightyNet_v2-bootstrap-OOB",
         "Dataset": Path(args.dataset).name,
         "# of Networks": args.networks,
         "# of Features": X.shape[1],
